@@ -8,6 +8,8 @@ on:
   # never cuts one at all. Running this by hand re-evaluates the branch and
   # rebuilds on its terms, instead of inventing a commit purely to force a build.
   workflow_dispatch:
+  # Dependabot's RustFS bumps: tested, never released from the PR.
+  pull_request:
 
 # Needed so semantic-release can push the release tag and create the GitHub
 # Release. Nothing is committed to the branch.
@@ -15,11 +17,33 @@ permissions:
   contents: write
 
 jobs:
+  # 0. The image serves fresh data, opens the last release's data (same storage format)
+  #    with every object as it was, and refuses data of another format.
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # the last release tag names the major to open
+
+      - name: Build the image
+        run: |
+          rustfs="$(sed -n 's#^FROM rustfs/rustfs:\([^@]*\)@.*#\1#p' Dockerfile)"
+          docker build -t lager:test --build-arg RUSTFS_VERSION="$rustfs" .
+
+      - name: Open fresh and last-release data
+        run: |
+          last="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          major="${last#v}"; major="${major%%.*}"
+          test/upgrade.sh lager:test ${last:+jhnnsrs/lager:$major}
+
   # 1. Let python-semantic-release decide the next version from the
   #    conventional-commit history, tag HEAD (vX.Y.Z on main / vX.Y.Z-rc.N on
   #    next) and cut a GitHub Release with generated notes. There is no test
   #    step: this repo builds an image from a Dockerfile and carries no suite.
   release:
+    needs: test
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     outputs:
       released: ${{ steps.release.outputs.released }}
@@ -97,6 +121,10 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+      - name: Read the RustFS release
+        id: rustfs
+        run: echo "version=$(sed -n 's#^FROM rustfs/rustfs:\([^@]*\)@.*#\1#p' Dockerfile)" >> "$GITHUB_OUTPUT"
+
       - name: Docker meta (semver multi-tag)
         id: meta
         uses: docker/metadata-action@v5
@@ -131,3 +159,4 @@ jobs:
           # The Dockerfile stamps this into org.opencontainers.image.version.
           build-args: |
             VERSION=${{ needs.release.outputs.version }}
+            RUSTFS_VERSION=${{ steps.rustfs.outputs.version }}
